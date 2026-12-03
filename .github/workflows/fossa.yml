@@ -21,12 +21,18 @@ jobs:
       - run: go version
       - name: run FOSSA analysis
         uses: fossas/fossa-action@29693cc50323968e039056be419b32989fc5880c # v2.0.0
+        if: ${{ env.FOSSA_API_KEY != '' }}
+        env:
+          FOSSA_API_KEY: ${{ secrets.FOSSA_API_KEY }}
         with:
-          api-key: ${{ secrets.FOSSA_API_KEY }}
+          api-key: ${{ env.FOSSA_API_KEY }}
 
       - name: run FOSSA policy test
         uses: fossas/fossa-action@29693cc50323968e039056be419b32989fc5880c # v2.0.0
+        if: ${{ env.FOSSA_API_KEY != '' }}
+        env:
+          FOSSA_API_KEY: ${{ secrets.FOSSA_API_KEY }}
         with:
-          api-key: ${{ secrets.FOSSA_API_KEY }}
+          api-key: ${{ env.FOSSA_API_KEY }}
           run-tests: true
           test-diff-revision: ${{ github.event.pull_request.base.sha }}
