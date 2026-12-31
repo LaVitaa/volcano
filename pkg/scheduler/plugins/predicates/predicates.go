@@ -352,6 +352,13 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 			}
 		}
 
+		if api.IsFullSimulation(ctx) && pp.enabledPredicates.podTopologySpreadEnable && !handleSkipPredicatePlugin(cycleState, podtopologyspread.Name) {
+			spread, ok := pp.FilterPlugins[podtopologyspread.Name].(*podtopologyspread.PodTopologySpread)
+			if !ok {
+				return fmt.Errorf("%s is unavailable during simulation", podtopologyspread.Name)
+			}
+			return spread.AddPod(ctx, cycleState, taskToSchedule.Pod, podInfoToAdd, k8sNodeInfo).AsError()
+		}
 		return nil
 	})
 
@@ -378,6 +385,13 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 				return fmt.Errorf("failed to call %s plugin for task %s/%s on node %s, plugin does not exist", interpodaffinity.Name, taskToRemove.Namespace, taskToRemove.Name, nodeInfo.Name)
 			}
 		}
+		if api.IsFullSimulation(ctx) && pp.enabledPredicates.podTopologySpreadEnable && !handleSkipPredicatePlugin(cycleState, podtopologyspread.Name) {
+			spread, ok := pp.FilterPlugins[podtopologyspread.Name].(*podtopologyspread.PodTopologySpread)
+			if !ok {
+				return fmt.Errorf("%s is unavailable during simulation", podtopologyspread.Name)
+			}
+			return spread.RemovePod(ctx, cycleState, taskToSchedule.Pod, podInfoToRemove, k8sNodeInfo).AsError()
+		}
 		return nil
 	})
 
@@ -386,7 +400,14 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 		k8sNodeInfo := k8sframework.NewNodeInfo(node.Pods()...)
 		k8sNodeInfo.SetNode(node.Node)
 
-		if pp.enabledPredicates.podAffinityEnable {
+		// Gang plans recheck every filter against the simulated pod set.
+		// Single-pod preemption uses its original affinity and CSI checks.
+		full := api.IsFullSimulation(ctx)
+		if full {
+			if err := pp.filterNode(task, node, cycleState, k8sNodeInfo, false); err != nil {
+				return err
+			}
+		} else if pp.enabledPredicates.podAffinityEnable {
 			isSkipInterPodAffinity := handleSkipPredicatePlugin(cycleState, interpodaffinity.Name)
 			if !isSkipInterPodAffinity {
 				if podAffinityFilter, exist := pp.FilterPlugins[interpodaffinity.Name]; exist {
@@ -402,7 +423,7 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 			}
 		}
 
-		if pp.enabledPredicates.nodeVolumeLimitsEnable && !handleSkipPredicatePlugin(cycleState, nodevolumelimits.CSIName) {
+		if !full && pp.enabledPredicates.nodeVolumeLimitsEnable && !handleSkipPredicatePlugin(cycleState, nodevolumelimits.CSIName) {
 			filter, exists := pp.FilterPlugins[nodevolumelimits.CSIName]
 			if !exists {
 				return fmt.Errorf("%s plugin is unavailable during preemption simulation", nodevolumelimits.CSIName)
@@ -686,6 +707,12 @@ func (pp *PredicatesPlugin) Predicate(task *api.TaskInfo, node *api.NodeInfo, st
 		return api.NewFitErrWithStatus(task, node, predicateStatus...)
 	}
 
+	return pp.filterNode(task, node, state, nodeInfo, pp.enabledPredicates.cacheEnable)
+}
+
+func (pp *PredicatesPlugin) filterNode(task *api.TaskInfo, node *api.NodeInfo, state fwk.CycleState, nodeInfo fwk.NodeInfo, useCache bool) error {
+	var err error
+	var predicateStatus []*api.Status
 	if node.Allocatable.MaxTaskNum <= len(nodeInfo.GetPods()) {
 		klog.V(4).Infof("NodePodNumber predicates Task <%s/%s> on Node <%s> failed, allocatable <%d>, existed <%d>",
 			task.Namespace, task.Name, node.Name, node.Allocatable.MaxTaskNum, len(nodeInfo.GetPods()))
@@ -729,7 +756,7 @@ func (pp *PredicatesPlugin) Predicate(task *api.TaskInfo, node *api.NodeInfo, st
 	// Check PredicateWithCache
 	var fit bool
 	predicateCacheStatus := make([]*api.Status, 0)
-	if pp.enabledPredicates.cacheEnable {
+	if useCache {
 		fit, err = pp.PredicateCache.PredicateWithCache(node.Name, task.Pod)
 		if err != nil {
 			predicateCacheStatus, fit, _ = predicateByStablefilter(nodeInfo)

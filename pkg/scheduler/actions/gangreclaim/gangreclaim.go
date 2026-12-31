@@ -182,7 +182,7 @@ func (gr *Action) reclaimJobInDomains(ssn *framework.Session, stmt *framework.St
 			if !ok {
 				continue
 			}
-			if err := stmt.RecoverOperations(plan); err != nil {
+			if err := utils.ApplyNominationPlan(ssn, stmt, plan); err != nil {
 				continue
 			}
 			return subJobHyperNodes

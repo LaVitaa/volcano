@@ -17,10 +17,13 @@ limitations under the License.
 package utils
 
 import (
+	"context"
+	"fmt"
 	"slices"
 
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
+	fwk "k8s.io/kube-scheduler/framework"
 
 	"volcano.sh/volcano/cmd/scheduler/app/options"
 	"volcano.sh/volcano/pkg/scheduler/api"
@@ -36,7 +39,7 @@ const (
 
 // BuildNominationPlanInDomain dry-runs eviction + placement in jobDomainHyperNode and returns a
 // fresh plan Statement only when the target job reaches JobPipelined. session is clean on return;
-// callers must RecoverOperations(plan) to commit, or may drop the plan if not proceeding.
+// callers use ApplyNominationPlan to stage it, or may drop the plan if not proceeding.
 func BuildNominationPlanInDomain(ssn *framework.Session, queue *api.QueueInfo, job *api.JobInfo, jobDomainHyperNode *api.HyperNodeInfo, victims []*api.TaskInfo, reason string, enablePredCache bool) (*framework.Statement, map[api.SubJobID]string, bool) {
 	if ssn == nil || job == nil || jobDomainHyperNode == nil {
 		return nil, nil, false
@@ -55,28 +58,7 @@ func BuildNominationPlanInDomain(ssn *framework.Session, queue *api.QueueInfo, j
 	}
 
 	jobWasReady := ssn.JobReady(job)
-	victimsPresent := len(victims) > 0
-
-	// Statement chain: one victimStmt (if any victims) plus one per successfully pipelined
-	// sub-job, each kept applied to session so subsequent trials see the cumulative state. Failed
-	// gradient trials Discard themselves. On success SaveOperations clones the chain into the
-	// returned plan before the deferred discard runs, leaving session clean either way.
-	var chain []*framework.Statement
-	discardChain := func() {
-		for i := len(chain) - 1; i >= 0; i-- {
-			chain[i].Discard()
-		}
-	}
-	defer discardChain()
-
-	if victimsPresent {
-		victimStmt := framework.NewStatement(ssn)
-		for _, victim := range victims {
-			victimStmt.Evict(victim, reason)
-		}
-		chain = append(chain, victimStmt)
-	}
-
+	simulation := gangSimulation{job: job, victims: victims}
 	subJobHyperNodes := make(map[api.SubJobID]string)
 	jobPipelinedAfterLastSubJob := false
 
@@ -87,41 +69,21 @@ func BuildNominationPlanInDomain(ssn *framework.Session, queue *api.QueueInfo, j
 			continue
 		}
 
-		var winnerStmt *framework.Statement
-		var winnerHN string
+		// Flat jobs try the domain itself as their only gradient.
+		gradients := [][]*api.HyperNodeInfo{{jobDomainHyperNode}}
 		if job.ContainsHardTopology() || job.ContainsHardPodGroupAntiAffinity() {
-			gradients, _ := ssn.HyperNodeGradientForSubJobFn(subJob, jobDomainHyperNode, api.PurposeEvict)
-		gradientSearch:
-			for _, row := range gradients {
-				for _, hn := range row {
-					if hn == nil {
-						continue
-					}
-					if trial, ok := runSimulateTrialAtHyperNode(ssn, queue, job, subJob, sjWS, hn.Name, victimsPresent, enablePredCache); ok {
-						winnerStmt = trial
-						winnerHN = hn.Name
-						break gradientSearch
-					}
-				}
-			}
-		} else {
-			hn := hyperNodeKeyForFlat(jobDomainHyperNode)
-			if trial, ok := runSimulateTrialAtHyperNode(ssn, queue, job, subJob, sjWS, hn, victimsPresent, enablePredCache); ok {
-				winnerStmt = trial
-				winnerHN = hn
-			}
+			gradients, _ = ssn.HyperNodeGradientForSubJobFn(subJob, jobDomainHyperNode, api.PurposeEvict)
 		}
-		if winnerStmt == nil {
+		selected := simulation.placeSubJob(ssn, queue, subJob.UID, sjWS, gradients, enablePredCache)
+		if selected == nil {
 			return nil, nil, false
 		}
+		subJobHyperNodes[subJob.UID] = selected.Name
+		jobPipelinedAfterLastSubJob = ssn.JobPipelined(simulation.job)
 
-		chain = append(chain, winnerStmt)
-		subJobHyperNodes[subJob.UID] = winnerHN
-		jobPipelinedAfterLastSubJob = ssn.JobPipelined(job)
-
-		// Stop once the cumulative chain satisfies the job.
+		// Stop once the simulated placements satisfy the job.
 		//   jobWasReady:                 job already JobReady; caller only requested one sub-job's pending placement.
-		//   jobPipelinedAfterLastSubJob: starting-up job; cumulative chain now flips JobPipelined.
+		//   jobPipelinedAfterLastSubJob: starting-up job; simulated job now flips JobPipelined.
 		if jobWasReady || jobPipelinedAfterLastSubJob {
 			break
 		}
@@ -130,15 +92,37 @@ func BuildNominationPlanInDomain(ssn *framework.Session, queue *api.QueueInfo, j
 	if !jobPipelinedAfterLastSubJob {
 		return nil, nil, false
 	}
-	plan := framework.SaveOperations(chain...)
+	// Validate reservations only after the whole gang fits. Save a detached
+	// plan and undo the temporary statement even if a reservation fails.
+	stmt := framework.NewStatement(ssn)
+	defer stmt.Discard()
+	for _, victim := range victims {
+		stmt.Evict(victim.Clone(), reason)
+	}
+	for _, placed := range simulation.placed {
+		task := job.Tasks[placed.UID].Clone()
+		if queue != nil && !ssn.Allocatable(queue, task) {
+			return nil, nil, false
+		}
+		if err := stmt.Pipeline(task, placed.NodeName, len(victims) > 0); err != nil {
+			klog.ErrorS(err, "Failed to reserve gang placement", "task", task.Name)
+			return nil, nil, false
+		}
+	}
+	plan := framework.SaveOperations(stmt)
 	return plan, subJobHyperNodes, true
 }
 
-func hyperNodeKeyForFlat(jobHN *api.HyperNodeInfo) string {
-	if jobHN != nil {
-		return jobHN.Name
+// ApplyNominationPlan isolates each attempt so a failed reservation cannot
+// leave evictions or earlier placements in the caller's statement.
+func ApplyNominationPlan(ssn *framework.Session, stmt, plan *framework.Statement) error {
+	attempt := framework.NewStatement(ssn)
+	if err := attempt.RecoverOperations(plan); err != nil {
+		attempt.Discard()
+		return err
 	}
-	return framework.ClusterTopHyperNode
+	stmt.Merge(attempt)
+	return nil
 }
 
 type evictionWorksheet struct {
@@ -210,87 +194,142 @@ func organizeEvictionWorksheet(ssn *framework.Session, job *api.JobInfo) *evicti
 	return jWorksheet
 }
 
-// runSimulateTrialAtHyperNode pipelines a sub-job's pending tasks onto nodes within the given
-// hyperNode in a fresh Statement. On success returns that Statement with its ops still applied
-// to session; the caller owns it and must keep, Discard, or Commit it. On failure session is
-// left unchanged.
-func runSimulateTrialAtHyperNode(
-	ssn *framework.Session,
-	queue *api.QueueInfo,
-	job *api.JobInfo,
-	subJob *api.SubJobInfo,
-	sjWS *evictionSubWorksheet,
-	hyperNodeKey string,
-	victimsPresent bool,
-	enablePredCache bool,
-) (*framework.Statement, bool) {
-	candidate := ssn.RealNodesList[hyperNodeKey]
-	if len(candidate) == 0 {
-		return nil, false
-	}
-
-	trial := framework.NewStatement(ssn)
-	success := false
-	defer func() {
-		if !success {
-			trial.Discard()
-		}
-	}()
-
-	tasks := sjWS.tasks.Clone()
-	ph := util.NewPredicateHelper()
-	for !tasks.Empty() {
-		task := tasks.Pop().(*api.TaskInfo)
-		if queue != nil && !ssn.Allocatable(queue, task) {
-			return nil, false
-		}
-		schedulable := ssn.FilterOutUnschedulableAndUnresolvableNodesForTask(task)
-		nodes := intersectNodesByName(candidate, schedulable)
-		if len(nodes) == 0 {
-			return nil, false
-		}
-		if err := ssn.PrePredicateFn(task); err != nil {
-			return nil, false
-		}
-		predicateNodes, _ := ph.PredicateNodes(task, nodes, func(t *api.TaskInfo, n *api.NodeInfo) error {
-			return simulatePredicate(ssn, t, n)
-		}, enablePredCache, ssn.NodesInShard)
-		if len(predicateNodes) == 0 {
-			return nil, false
-		}
-		bestNode := prioritizeNodesForSimulate(ssn, task, predicateNodes)
-		if bestNode == nil {
-			return nil, false
-		}
-		if !task.InitResreq.LessEqual(bestNode.FutureIdle(), api.Zero) {
-			return nil, false
-		}
-		if err := trial.Pipeline(task, bestNode.Name, victimsPresent); err != nil {
-			klog.ErrorS(err, "Simulate pipeline failed", "task", task.Name)
-			return nil, false
-		}
-	}
-
-	if len(trial.Operations()) == 0 {
-		return nil, false
-	}
-	if !ssn.SubJobReady(job, subJob) && !ssn.SubJobPipelined(job, subJob) {
-		return nil, false
-	}
-	success = true
-	return trial, true
+// gangSimulation holds only successful placements, in scheduling order. A failed
+// gradient must leave both the job indexes and the replay sequence intact.
+type gangSimulation struct {
+	job     *api.JobInfo
+	victims []*api.TaskInfo
+	placed  []*api.TaskInfo
 }
 
-func simulatePredicate(ssn *framework.Session, task *api.TaskInfo, node *api.NodeInfo) error {
-	if ok, resources := task.InitResreq.LessEqualWithResourcesName(node.FutureIdle(), api.Zero); !ok {
-		var statusSets api.StatusSets
-		statusSets = append(statusSets, &api.Status{Code: api.Unschedulable, Reason: api.WrapInsufficientResourceReason(resources)})
-		return api.NewFitErrWithStatus(task, node, statusSets...)
+func (g *gangSimulation) placeSubJob(ssn *framework.Session, queue *api.QueueInfo, subJobID api.SubJobID,
+	worksheet *evictionSubWorksheet, gradients [][]*api.HyperNodeInfo, enablePredCache bool) *api.HyperNodeInfo {
+	for _, row := range gradients {
+		for _, hn := range row {
+			if hn != nil && g.runSimulateTrialAtHyperNode(ssn, queue, subJobID, worksheet, hn.Name, enablePredCache) {
+				return hn
+			}
+		}
 	}
-	// Victims have already been tentatively removed and earlier placements
-	// are visible to predicates. Unlike candidate discovery, this final fit
-	// check must reject resolvable failures too (for example, CSI limits).
-	return ssn.PredicateFn(task, node)
+	return nil
+}
+
+func (g *gangSimulation) runSimulateTrialAtHyperNode(ssn *framework.Session, queue *api.QueueInfo, subJobID api.SubJobID,
+	sjWS *evictionSubWorksheet, hyperNodeKey string, enablePredCache bool) bool {
+	candidate := ssn.RealNodesList[hyperNodeKey]
+	if len(candidate) == 0 {
+		return false
+	}
+	trial := *g
+	trial.job = g.job.Clone()
+	ctx := api.WithFullSimulation(context.Background())
+	tasks := sjWS.tasks.Clone()
+	for !tasks.Empty() {
+		id := tasks.Pop().(*api.TaskInfo).UID
+		task := trial.job.Tasks[id]
+		// JobInfo.Clone clones TaskInfo but shares Pod pointers with the session.
+		task.Pod = task.Pod.DeepCopy()
+		eligible := ssn.FilterOutUnschedulableAndUnresolvableNodesForTask(task)
+		if len(ssn.NodeList) > 0 && len(eligible) == 0 {
+			return false
+		}
+		nodes := intersectNodesByName(candidate, eligible)
+		if len(nodes) == 0 || ssn.PrePredicateFn(task) != nil {
+			return false
+		}
+		// A preemption candidate may still fail device or inter-pod checks.
+		// Limit the number of feasible nodes only after simulation.
+		screening := util.NewPredicateHelperWithFeasibleNodeTarget(int32(len(nodes)))
+		nodes, _ = screening.PredicateNodes(task, nodes, ssn.PredicateForPreemptAction, enablePredCache, ssn.NodesInShard)
+		if len(nodes) == 0 {
+			return false
+		}
+		state, copies, err := trial.replay(ctx, ssn, task)
+		if err != nil {
+			klog.V(4).InfoS("Failed to replay gang placements", "task", task.Name, "err", err)
+			return false
+		}
+		if queue != nil && !ssn.SimulateAllocatableFn(ctx, state, queue, task) {
+			return false
+		}
+		for i, node := range nodes {
+			if copyNode := copies[node.Name]; copyNode != nil {
+				nodes[i] = copyNode
+			}
+		}
+		// Predicate errors are valid only for this particular placement prefix.
+		feasible, _ := util.NewPredicateHelper().PredicateNodes(task, nodes, func(t *api.TaskInfo, n *api.NodeInfo) error {
+			// Untouched nodes only need a copy if the predicate helper visits them.
+			if copies[n.Name] == nil && n.Node != nil {
+				n = n.Clone()
+			}
+			return simulatePredicate(ctx, ssn, state.Clone(), t, n)
+		}, enablePredCache, ssn.NodesInShard)
+		best := prioritizeNodesForSimulate(ssn, task, feasible)
+		if best == nil || !task.InitResreq.LessEqual(best.FutureIdle(), api.Zero) {
+			return false
+		}
+		task.NodeName = best.Name
+		trial.job.UpdateTaskStatus(task, api.Pipelined)
+		trial.placed = append(trial.placed, task)
+	}
+	subJob := trial.job.SubJobs[subJobID]
+	if subJob == nil || (!ssn.SubJobReady(trial.job, subJob) && !ssn.SubJobPipelined(trial.job, subJob)) {
+		return false
+	}
+	*g = trial
+	return true
+}
+
+// Each task has its own prefilter state. Replay removals and placements on
+// the same per-node copy, invoking each plugin before changing the pod set.
+func (g *gangSimulation) replay(ctx context.Context, ssn *framework.Session, task *api.TaskInfo) (fwk.CycleState, map[string]*api.NodeInfo, error) {
+	state := ssn.GetCycleState(task.UID).Clone()
+	copies := make(map[string]*api.NodeInfo)
+	nodeFor := func(name string) *api.NodeInfo {
+		if copies[name] == nil && ssn.Nodes[name] != nil {
+			copies[name] = ssn.Nodes[name].Clone()
+		}
+		return copies[name]
+	}
+	for _, victim := range g.victims {
+		node := nodeFor(victim.NodeName)
+		if node == nil || node.Tasks[api.PodKey(victim.Pod)] == nil {
+			return nil, nil, fmt.Errorf("missing victim %s on %s", victim.UID, victim.NodeName)
+		}
+		removed := victim.Clone()
+		removed.Pod = victim.Pod.DeepCopy()
+		if err := ssn.SimulateRemoveTaskFn(ctx, state, task, removed, node); err != nil {
+			return nil, nil, err
+		}
+		node.RemoveTask(removed)
+	}
+	for _, placed := range g.placed {
+		node := nodeFor(placed.NodeName)
+		if node == nil {
+			return nil, nil, fmt.Errorf("missing placement node %s", placed.NodeName)
+		}
+		added := placed.Clone()
+		added.Pod = placed.Pod.DeepCopy()
+		// Account for concrete devices as well as scalar capacity on the copy.
+		if added.Resreq.LessEqual(node.Idle, api.Zero) {
+			added.Status = api.Allocated
+		}
+		if err := ssn.SimulateAddTaskFn(ctx, state, task, added, node); err != nil {
+			return nil, nil, err
+		}
+		if err := node.AddTask(added); err != nil {
+			return nil, nil, err
+		}
+	}
+	return state, copies, nil
+}
+
+func simulatePredicate(ctx context.Context, ssn *framework.Session, state fwk.CycleState, task *api.TaskInfo, node *api.NodeInfo) error {
+	if ok, resources := task.InitResreq.LessEqualWithResourcesName(node.FutureIdle(), api.Zero); !ok {
+		return api.NewFitErrWithStatus(task, node, &api.Status{Code: api.Unschedulable, Reason: api.WrapInsufficientResourceReason(resources)})
+	}
+	return ssn.SimulatePredicateFn(ctx, state, task, node)
 }
 
 // intersectNodesByName returns nodes from primary whose names appear in filter (legacy reclaim/preempt
@@ -301,7 +340,7 @@ func intersectNodesByName(primary, filter []*api.NodeInfo) []*api.NodeInfo {
 		return nil
 	}
 	if len(filter) == 0 {
-		return primary
+		return slices.Clone(primary)
 	}
 	allow := make(map[string]struct{}, len(filter))
 	for _, n := range filter {

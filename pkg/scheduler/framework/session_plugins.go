@@ -934,6 +934,13 @@ func (ssn *Session) SimulatePredicateFn(ctx context.Context, state fwk.CycleStat
 			}
 			pfn, found := ssn.simulatePredicateFns[plugin.Name]
 			if !found {
+				// Multi-task plans must also recheck ordinary-only plugins on
+				// the projected node after earlier placements changed it.
+				if fn := ssn.predicateFns[plugin.Name]; fn != nil && api.IsFullSimulation(ctx) {
+					if err := fn(task, node); err != nil {
+						return err
+					}
+				}
 				continue
 			}
 			err := pfn(ctx, state, task, node)

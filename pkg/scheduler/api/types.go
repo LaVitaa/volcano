@@ -410,6 +410,19 @@ type VictimTasksFn func([]*TaskInfo) []*TaskInfo
 // AllocatableFn is the func declaration used to check whether the task can be allocated
 type AllocatableFn func(*QueueInfo, *TaskInfo) bool
 
+type fullSimulationKey struct{}
+
+// WithFullSimulation requests all placement constraints on the simulated
+// snapshot, including filters normally handled by candidate discovery.
+func WithFullSimulation(ctx context.Context) context.Context {
+	return context.WithValue(ctx, fullSimulationKey{}, true)
+}
+
+// IsFullSimulation reports whether simulation must validate a complete placement.
+func IsFullSimulation(ctx context.Context) bool {
+	return ctx.Value(fullSimulationKey{}) == true
+}
+
 // SimulateRemoveTaskFn is the func declaration used to simulate the result of removing a task from a node.
 type SimulateRemoveTaskFn func(ctx context.Context, state fwk.CycleState, taskToSchedule *TaskInfo, taskInfoToRemove *TaskInfo, nodeInfo *NodeInfo) error
 

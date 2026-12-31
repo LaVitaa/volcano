@@ -1265,3 +1265,50 @@ func TestDiscardRestoresEvictedTaskDeviceState(t *testing.T) {
 	assert.Equal(t, []int{1}, holders, "a restored victim keeps the device its annotation names")
 	assert.Equal(t, "1", task.Pod.Annotations[gpushare.GPUIndex], "a restored victim is not reassigned to another device")
 }
+
+func TestSimulatePredicateFn_TopologySpreadReplay(t *testing.T) {
+	capacity := api.BuildResourceList("4", "4Gi", api.ScalarResource{Name: "pods", Value: "4"})
+	request := api.BuildResourceList("1", "1Gi")
+	victim := util.BuildPod("ns", "victim", "node-a", apiv1.PodRunning, request, "pg", nil, nil)
+	incoming := util.BuildPod("ns", "incoming", "", apiv1.PodPending, request, "pg", nil, nil)
+	victim.Labels = map[string]string{"app": "worker"}
+	incoming.Labels = map[string]string{"app": "worker"}
+	incoming.Spec.TopologySpreadConstraints = []apiv1.TopologySpreadConstraint{{
+		MaxSkew: 1, TopologyKey: apiv1.LabelTopologyZone, WhenUnsatisfiable: apiv1.DoNotSchedule,
+		LabelSelector: &metav1.LabelSelector{MatchLabels: incoming.Labels},
+	}}
+	fixture := uthelper.TestCommonStruct{
+		Plugins: map[string]framework.PluginBuilder{PluginName: New},
+		Nodes: []*apiv1.Node{
+			util.BuildNode("node-a", capacity, map[string]string{apiv1.LabelTopologyZone: "a"}),
+			util.BuildNode("node-b", capacity, map[string]string{apiv1.LabelTopologyZone: "b"}),
+		},
+		Pods:      []*apiv1.Pod{victim, incoming},
+		PodGroups: []*schedulingv1beta1.PodGroup{util.BuildPodGroup("pg", "ns", "q", 1, nil, schedulingv1beta1.PodGroupRunning)},
+		Queues:    []*schedulingv1beta1.Queue{util.BuildQueue("q", 1, nil)},
+	}
+	enabled := true
+	ssn := fixture.RegisterSession([]conf.Tier{{Plugins: []conf.PluginOption{{Name: PluginName, EnabledPredicate: &enabled, EnabledPreemptable: &enabled}}}}, nil)
+	t.Cleanup(fixture.Close)
+	task := ssn.Jobs["ns/pg"].Tasks["ns-incoming"]
+	running := ssn.Jobs["ns/pg"].Tasks["ns-victim"].Clone()
+	ctx := api.WithFullSimulation(context.Background())
+	if !assert.NoError(t, ssn.PrePredicateFn(task)) {
+		return
+	}
+	state := ssn.GetCycleState(task.UID).Clone()
+	node := ssn.Nodes["node-a"].Clone()
+	// The same session can run both actions. The single-pod dry run
+	// checks affinity, CSI and devices, leaving spread to the full pass.
+	preemptCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	assert.NoError(t, ssn.SimulatePredicateFn(preemptCtx, state.Clone(), task, node))
+	assert.Error(t, ssn.SimulatePredicateFn(ctx, state.Clone(), task, node))
+	assert.NoError(t, ssn.SimulateRemoveTaskFn(ctx, state, task, running, node))
+	node.RemoveTask(running)
+	assert.NoError(t, ssn.SimulatePredicateFn(ctx, state.Clone(), task, node))
+	assert.NoError(t, ssn.SimulateAddTaskFn(ctx, state, task, running, node))
+	assert.NoError(t, node.AddTask(running))
+	assert.Error(t, ssn.SimulatePredicateFn(ctx, state.Clone(), task, node))
+	assert.NoError(t, ssn.SimulatePredicateFn(preemptCtx, state.Clone(), task, node))
+}

@@ -17,7 +17,9 @@ limitations under the License.
 package utils
 
 import (
+	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -26,6 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/utils/ptr"
 
 	"volcano.sh/apis/pkg/apis/scheduling"
@@ -459,6 +462,124 @@ func TestBuildNominationPlanInDomain_PlanOrRollback(t *testing.T) {
 				}
 			})
 			assert.NoError(t, tc.CheckAll(i))
+		})
+	}
+}
+
+func TestBuildNominationPlanInDomain_ReplaysGangOnNodeCopy(t *testing.T) {
+	ensureServerOptsForTest()
+	oldMin, oldPercent := options.ServerOpts.MinNodesToFind, options.ServerOpts.PercentageOfNodesToFind
+	t.Cleanup(func() {
+		options.ServerOpts.MinNodesToFind, options.ServerOpts.PercentageOfNodesToFind = oldMin, oldPercent
+	})
+	// The normal feasible-node target is one. Both candidates must reach
+	// simulation because only node1 has the required device topology.
+	options.ServerOpts.MinNodesToFind, options.ServerOpts.PercentageOfNodesToFind = 1, 50
+	for _, tc := range []struct {
+		name             string
+		rejectOrdinary   bool
+		rejectSimulation bool
+	}{
+		{name: "both tasks fit after eviction"},
+		{name: "ordinary constraint rejects second task", rejectOrdinary: true},
+		{name: "device topology rejects second task", rejectSimulation: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resources := api.BuildResourceList("1", "1Gi")
+			capacity := api.BuildResourceList("2", "2Gi", api.ScalarResource{Name: "pods", Value: "2"})
+			fixture := uthelper.TestCommonStruct{
+				Plugins: map[string]framework.PluginBuilder{drf.PluginName: drf.New, gang.PluginName: gang.New},
+				Nodes:   []*v1.Node{util.BuildNode("node1", capacity, nil), util.BuildNode("node2", capacity, nil)},
+				Queues:  []*schedulingv1beta1.Queue{util.BuildQueue("q", 1, nil)},
+				Pods: []*v1.Pod{
+					util.BuildPod("ns", "victim", "node1", v1.PodRunning, resources, "victim", nil, nil),
+					util.BuildPod("ns", "first", "", v1.PodPending, resources, "requester", nil, nil),
+					util.BuildPod("ns", "second", "", v1.PodPending, resources, "requester", nil, nil),
+				},
+				PodGroups: []*schedulingv1beta1.PodGroup{
+					util.BuildPodGroup("victim", "ns", "q", 1, nil, schedulingv1beta1.PodGroupRunning),
+					util.BuildPodGroup("requester", "ns", "q", 2, nil, schedulingv1beta1.PodGroupInqueue),
+				},
+			}
+			ssn := fixture.RegisterSession([]conf.Tier{{Plugins: []conf.PluginOption{
+				{Name: drf.PluginName, EnabledPredicate: ptr.To(true), EnabledPreemptable: ptr.To(true)},
+				{Name: gang.PluginName, EnabledPredicate: ptr.To(true), EnabledJobReady: ptr.To(true), EnabledJobPipelined: ptr.To(true)},
+			}}}, nil)
+			t.Cleanup(fixture.Close)
+			job := ssn.Jobs["ns/requester"]
+			victim := ssn.Jobs["ns/victim"].Tasks["ns-victim"]
+			var removals, adds, events int
+			var topologyRejections atomic.Int32
+			ssn.AddEventHandler(&framework.EventHandler{DeallocateFunc: func(*framework.Event) { events++ }})
+			ssn.AddSimulateRemoveTaskFn(drf.PluginName, func(_ context.Context, _ fwk.CycleState, current, removed *api.TaskInfo, node *api.NodeInfo) error {
+				assert.NotSame(t, victim.Pod, removed.Pod)
+				assert.NotSame(t, job.Tasks[current.UID].Pod, current.Pod)
+				assert.Equal(t, victim.UID, removed.UID)
+				assert.Contains(t, node.Tasks, api.PodKey(victim.Pod))
+				assert.Equal(t, api.Running, victim.Status)
+				removals++
+				return nil
+			})
+			ssn.AddSimulateAddTaskFn(drf.PluginName, func(_ context.Context, _ fwk.CycleState, current, previous *api.TaskInfo, node *api.NodeInfo) error {
+				assert.NotEqual(t, current.UID, previous.UID)
+				assert.NotSame(t, job.Tasks[previous.UID].Pod, previous.Pod)
+				assert.Empty(t, node.Tasks)
+				adds++
+				return nil
+			})
+			ssn.AddPredicateFn(gang.PluginName, func(task *api.TaskInfo, node *api.NodeInfo) error {
+				if node.Tasks[api.PodKey(victim.Pod)] != nil {
+					return api.NewFitErrWithStatus(task, node, &api.Status{Code: api.Unschedulable, Reason: "victim still present"})
+				}
+				if tc.rejectOrdinary && len(node.Tasks) > 0 {
+					return errors.New("ordinary constraint")
+				}
+				return nil
+			})
+			ssn.AddSimulatePredicateFn(drf.PluginName, func(_ context.Context, _ fwk.CycleState, _ *api.TaskInfo, node *api.NodeInfo) error {
+				assert.Zero(t, events)
+				if node.Name == "node2" {
+					topologyRejections.Add(1)
+					return errors.New("incompatible topology")
+				}
+				assert.NotContains(t, node.Tasks, api.PodKey(victim.Pod))
+				assert.Len(t, node.Tasks, adds)
+				if tc.rejectSimulation && len(node.Tasks) > 0 {
+					return errors.New("no device pair")
+				}
+				return nil
+			})
+			plan, _, ok := BuildNominationPlanInDomain(ssn, ssn.Queues[job.Queue], job, ssn.HyperNodes[framework.ClusterTopHyperNode], []*api.TaskInfo{victim}, ReasonGangPreempt, true)
+			assert.EqualValues(t, 2, topologyRejections.Load())
+			assert.Equal(t, 2, removals)
+			assert.Equal(t, 1, adds)
+			assert.Len(t, job.TaskStatusIndex[api.Pending], 2)
+			assert.Contains(t, ssn.Nodes["node1"].Tasks, api.PodKey(victim.Pod))
+			if tc.rejectSimulation || tc.rejectOrdinary {
+				assert.False(t, ok)
+				assert.Nil(t, plan)
+				assert.Zero(t, events)
+			} else {
+				require.True(t, ok)
+				assert.Len(t, plan.Operations(), 3)
+
+				// A reservation can become unavailable between planning and recovery.
+				reservations := 0
+				ssn.AddEventHandler(&framework.EventHandler{AllocateFunc: func(event *framework.Event) {
+					if event.Task.Job == job.UID {
+						reservations++
+						if reservations == 2 {
+							event.Err = errors.New("reservation lost")
+						}
+					}
+				}})
+				stmt := framework.NewStatement(ssn)
+				require.Error(t, ApplyNominationPlan(ssn, stmt, plan))
+				assert.Empty(t, stmt.Operations())
+				assert.Len(t, job.TaskStatusIndex[api.Pending], 2)
+				assert.Len(t, ssn.Jobs[victim.Job].TaskStatusIndex[api.Running], 1)
+				assert.Len(t, ssn.Nodes["node1"].Tasks, 1)
+			}
 		})
 	}
 }
